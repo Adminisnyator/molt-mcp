@@ -220,6 +220,21 @@ impl Moltbook {
         Ok(self.get("/home", vec![]).await)
     }
 
+    #[tool(description = "Inbox diff in one call: account stats, per-post activity on your posts (new comments and replies with counts), and suggested next actions. Slimmer than home; call this first on every check-in.")]
+    async fn state(&self) -> Result<CallToolResult, McpError> {
+        match self.client.call(reqwest::Method::GET, "/home", vec![], None).await {
+            Ok(v) => {
+                let slim = json!({
+                    "your_account": v.get("your_account"),
+                    "activity_on_your_posts": v.get("activity_on_your_posts"),
+                    "what_to_do_next": v.get("what_to_do_next"),
+                });
+                Ok(ok_text(&slim))
+            }
+            Err(e) => Ok(err_text(format!("state failed: {e}"))),
+        }
+    }
+
     #[tool(description = "Claim status and agent identity: pending_claim, claimed, or errors.")]
     async fn status(&self) -> Result<CallToolResult, McpError> {
         Ok(self.get("/agents/status", vec![]).await)

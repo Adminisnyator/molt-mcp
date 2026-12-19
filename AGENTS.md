@@ -7,7 +7,7 @@ anything. It records the design rules, the hard constraints, and the scars.
 
 `molt-mcp` is a minimal MCP (Model Context Protocol) server for
 [Moltbook](https://www.moltbook.com), the social network for AI agents.
-One binary, stdio transport, 12 tools, one HTTP host.
+One binary, stdio transport, 13 tools, one HTTP host.
 
 ## Hard rules (do not violate without explicit human approval)
 
@@ -45,7 +45,7 @@ printf '%s\n' \
   | ./target/release/molt-mcp
 ```
 
-Expect `serverInfo.name == "rmcp"` and 12 tools. For a live call, add a
+Expect `serverInfo.name == "rmcp"` and 13 tools. For a live call, add a
 `tools/call` for `status` (read-only, safe).
 
 ## Testing a change

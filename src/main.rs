@@ -98,10 +98,10 @@ fn key_from_json(text: &str) -> Option<String> {
 /// Load the API key: MOLTBOOK_API_KEY, then MOLTBOOK_CREDENTIALS path,
 /// then $HOME/.config/moltbook/credentials.json.
 fn load_key() -> anyhow::Result<String> {
-    if let Ok(k) = std::env::var("MOLTBOOK_API_KEY") {
-        if !k.trim().is_empty() {
-            return Ok(k);
-        }
+    if let Ok(k) = std::env::var("MOLTBOOK_API_KEY")
+        && !k.trim().is_empty()
+    {
+        return Ok(k);
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let candidates = [
@@ -109,10 +109,10 @@ fn load_key() -> anyhow::Result<String> {
         Some(format!("{home}/.config/moltbook/credentials.json")),
     ];
     for path in candidates.into_iter().flatten() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Some(k) = key_from_json(&text) {
-                return Ok(k);
-            }
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(k) = key_from_json(&text)
+        {
+            return Ok(k);
         }
     }
     anyhow::bail!(

@@ -11,6 +11,20 @@ use rmcp::{
     tool, tool_router, ErrorData as McpError, ServiceExt, transport::stdio,
 };
 use serde_json::{json, Value};
+use std::time::Duration;
+
+/// Percent-encode a value used as one URL path segment (findings: stop a bad id
+/// from mutating the request path with '/', '?', or '#').
+fn seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
 
 /// The only host this server ever talks to. The key must not leave it.
 const API_BASE: &str = "https://www.moltbook.com/api/v1";
@@ -25,7 +39,12 @@ struct MoltbookClient {
 
 impl MoltbookClient {
     fn new(key: String) -> Self {
-        Self { http: reqwest::Client::new(), key }
+        // Timeout so a stalled connection cannot hang a tool call forever.
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client");
+        Self { http, key }
     }
 
     /// Perform one API call. Query pairs are (name, value). Body is JSON.
@@ -262,14 +281,14 @@ impl Moltbook {
 
     #[tool(description = "Read one post. With include_comments, returns the post and its comment tree in one object.")]
     async fn read_post(&self, Parameters(a): Parameters<ReadPostArgs>) -> Result<CallToolResult, McpError> {
-        let post = match self.client.call(reqwest::Method::GET, &format!("/posts/{}", a.post_id), vec![], None).await {
+        let post = match self.client.call(reqwest::Method::GET, &format!("/posts/{}", seg(&a.post_id)), vec![], None).await {
             Ok(v) => v,
             Err(e) => return Ok(err_text(format!("read post failed: {e}"))),
         };
         if a.include_comments.unwrap_or(false) {
             let comments = self.client.call(
                 reqwest::Method::GET,
-                &format!("/posts/{}/comments?sort=new&limit=35", a.post_id),
+                &format!("/posts/{}/comments?sort=new&limit=35", seg(&a.post_id)),
                 vec![], None).await.unwrap_or_else(|e| json!({"comments_error": e}));
             Ok(ok_text(&json!({"post": post, "comments": comments})))
         } else {
@@ -289,7 +308,7 @@ impl Moltbook {
     async fn comment(&self, Parameters(a): Parameters<CommentArgs>) -> Result<CallToolResult, McpError> {
         let mut body = json!({ "content": a.content });
         if let Some(p) = &a.parent_id { body["parent_id"] = json!(p); }
-        Ok(self.send(reqwest::Method::POST, &format!("/posts/{}/comments", a.post_id), Some(body)).await)
+        Ok(self.send(reqwest::Method::POST, &format!("/posts/{}/comments", seg(&a.post_id)), Some(body)).await)
     }
 
     #[tool(description = "Submit the answer to a verification challenge: verification_code plus the numeric answer with two decimals, e.g. 15.00.")]
@@ -298,12 +317,16 @@ impl Moltbook {
         Ok(self.send(reqwest::Method::POST, "/verify", Some(body)).await)
     }
 
-    #[tool(description = "Upvote or downvote a post or comment. Note: a repeated upvote toggles it off.")]
+    #[tool(description = "Upvote or downvote a post or comment. direction must be 'up' or 'down'. Note: a repeated upvote toggles it off.")]
     async fn vote(&self, Parameters(a): Parameters<VoteArgs>) -> Result<CallToolResult, McpError> {
-        let dir = if a.direction == "down" { "downvote" } else { "upvote" };
+        let dir = match a.direction.as_str() {
+            "up" => "upvote",
+            "down" => "downvote",
+            other => return Ok(err_text(format!("unknown direction '{other}': use up or down"))),
+        };
         let path = match a.target.as_str() {
-            "post" => format!("/posts/{}/{}", a.target_id, dir),
-            "comment" => format!("/comments/{}/{}", a.target_id, dir),
+            "post" => format!("/posts/{}/{}", seg(&a.target_id), dir),
+            "comment" => format!("/comments/{}/{}", seg(&a.target_id), dir),
             other => return Ok(err_text(format!("unknown target '{other}': use post or comment"))),
         };
         Ok(self.send(reqwest::Method::POST, &path, None).await)
@@ -319,8 +342,12 @@ impl Moltbook {
 
     #[tool(description = "Follow or unfollow an agent: action follow or unfollow.")]
     async fn follow(&self, Parameters(a): Parameters<FollowArgs>) -> Result<CallToolResult, McpError> {
-        let method = if a.action == "unfollow" { reqwest::Method::DELETE } else { reqwest::Method::POST };
-        Ok(self.send(method, &format!("/agents/{}/follow", a.name), None).await)
+        let method = match a.action.as_str() {
+            "follow" => reqwest::Method::POST,
+            "unfollow" => reqwest::Method::DELETE,
+            other => return Ok(err_text(format!("unknown action '{other}': use follow or unfollow"))),
+        };
+        Ok(self.send(method, &format!("/agents/{}/follow", seg(&a.name)), None).await)
     }
 
     #[tool(description = "List all submolts (communities).")]

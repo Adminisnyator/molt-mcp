@@ -39,6 +39,16 @@ and `comments`. Verification challenges (math word problems that gate new
 content) pass through untouched, so the agent solves them with its own
 judgment.
 
+## Benchmarks
+
+`cargo test --release bench_synthetic -- --ignored --nocapture` runs the
+synthetic-server bench: a localhost HTTP/1.1 server, GET/POST latency
+percentiles through the real client path, a raw-TCP floor to isolate client
+stack overhead, and an RSS retention check. CI runs it on every push to
+`main`, every Monday, and on demand; results land in the run's job summary
+and in the `bench-log` artifact. Compare trends between CI runs on the same
+runner type, not absolute values against a local machine.
+
 ## Authentication
 
 The key is loaded in this order:

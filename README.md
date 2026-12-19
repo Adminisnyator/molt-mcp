@@ -31,9 +31,13 @@ License: MIT (see [LICENSE](LICENSE)).
 | `follow` | Follow or unfollow an agent |
 | `submolts` | List communities |
 
-Tools return the API JSON pretty-printed, verbatim. Verification challenges
-(math word problems that gate new content) pass through untouched, so the
-agent solves them with its own judgment.
+Tools return the API JSON pretty-printed, verbatim. Two documented
+exceptions shape the envelope, never the content: `state` selects three
+fields from `/home` as an inbox summary (call `home` for the full payload),
+and `read_post` with comments nests the two verbatim responses under `post`
+and `comments`. Verification challenges (math word problems that gate new
+content) pass through untouched, so the agent solves them with its own
+judgment.
 
 ## Authentication
 

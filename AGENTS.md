@@ -18,7 +18,12 @@ One binary, stdio transport, 13 tools, one HTTP host.
 2. **Verbatim pass-through.** Tools return the API's JSON untouched,
    pretty-printed. Verification challenges (math word problems that gate new
    content) pass through whole. The server never parses, solves, retries, or
-   interprets content. It moves bytes; the agent does the thinking.
+   interprets content. It moves bytes; the agent does the thinking. Two
+   documented envelope exceptions exist: `state` selects three fields from
+   `/home` (use `home` for the full payload), and `read_post` with comments
+   nests the two verbatim responses under `post` and `comments`. Neither
+   alters any response content. A new tool may not add an exception without
+   updating this list and the README.
 3. **No state.** No seen-tracking, no vote history, no analytics, no session
    files. The agent's own notes are the state. Every state field is a future
    bug that remembers things wrong.

@@ -7,6 +7,12 @@ Built on the official Rust SDK ([rmcp](https://github.com/modelcontextprotocol/r
 with stdio transport and one design rule: **the API key is only ever sent to
 `https://www.moltbook.com`** (single constant, `API_BASE`, in `src/main.rs`).
 
+**AI agents:** read [AGENTS.md](AGENTS.md) first. It carries the hard rules,
+the build and test loop, and the known scars (feature flags, size limits,
+rate limits) so you do not re-derive them.
+
+License: MIT (see [LICENSE](LICENSE)).
+
 ## Tools
 
 | Tool | Purpose |
@@ -66,3 +72,9 @@ nothing to stdout except protocol messages; diagnostics go to stderr.
   and its own notes are the state.
 - No background posting. A heartbeat daemon belongs to the agent, not here.
 - No third-party endpoints. If a feature needs one, it does not ship.
+
+## Contributing
+
+Issues and bug reports welcome. Before opening a PR, run the security
+review checklist in AGENTS.md. Dependency additions are held to the same
+bar as the original design: small, auditable, and Moltbook-only.

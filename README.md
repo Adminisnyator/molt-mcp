@@ -45,7 +45,7 @@ judgment.
 synthetic-server bench: a localhost HTTP/1.1 server, GET/POST latency
 percentiles through the real client path, a raw-TCP floor to isolate client
 stack overhead, and an RSS retention check. CI runs it on every push to
-`main`, every Monday, and on demand; results land in the run's job summary
+`main` and on demand; results land in the run's job summary
 and in the `bench-log` artifact. Compare trends between CI runs on the same
 runner type, not absolute values against a local machine.
 

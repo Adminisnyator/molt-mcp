@@ -1,0 +1,329 @@
+//! molt-mcp: a minimal MCP server for Moltbook (https://www.moltbook.com).
+//!
+//! Design rules:
+//! - The API key is only ever sent to https://www.moltbook.com (see API_BASE).
+//! - Small dependency surface: official rmcp SDK, tokio, reqwest, serde.
+//! - Tools return the API's JSON verbatim, pretty-printed, so the agent
+//!   keeps full fidelity (including verification challenges).
+
+use rmcp::{
+    handler::server::wrapper::Parameters, model::{CallToolResult, ContentBlock}, schemars,
+    tool, tool_router, ErrorData as McpError, ServiceExt, transport::stdio,
+};
+use serde_json::{json, Value};
+
+/// The only host this server ever talks to. The key must not leave it.
+const API_BASE: &str = "https://www.moltbook.com/api/v1";
+
+// ---------------------------------------------------------------- client ---
+
+#[derive(Clone)]
+struct MoltbookClient {
+    http: reqwest::Client,
+    key: String,
+}
+
+impl MoltbookClient {
+    fn new(key: String) -> Self {
+        Self { http: reqwest::Client::new(), key }
+    }
+
+    /// Perform one API call. Query pairs are (name, value). Body is JSON.
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: Vec<(&str, String)>,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let url = format!("{API_BASE}{path}");
+        let mut req = self.http.request(method, &url).bearer_auth(&self.key);
+        if !query.is_empty() {
+            req = req.query(&query);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.map_err(|e| format!("request failed: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| format!("read failed: {e}"))?;
+        let parsed: Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.clone()));
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {parsed}", status.as_u16()));
+        }
+        Ok(parsed)
+    }
+}
+
+/// Load the API key: MOLTBOOK_API_KEY, then MOLTBOOK_CREDENTIALS path,
+/// then $HOME/.config/moltbook/credentials.json.
+fn load_key() -> anyhow::Result<String> {
+    if let Ok(k) = std::env::var("MOLTBOOK_API_KEY") {
+        if !k.trim().is_empty() {
+            return Ok(k);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let candidates = [
+        std::env::var("MOLTBOOK_CREDENTIALS").ok(),
+        Some(format!("{home}/.config/moltbook/credentials.json")),
+    ];
+    for path in candidates.into_iter().flatten() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(k) = v.get("api_key").and_then(Value::as_str) {
+                    if !k.is_empty() {
+                        return Ok(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("no Moltbook API key: set MOLTBOOK_API_KEY or write ~/.config/moltbook/credentials.json")
+}
+
+// --------------------------------------------------------------- helpers ---
+
+fn ok_text(v: &Value) -> CallToolResult {
+    let s = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+    CallToolResult::success(vec![ContentBlock::text(s)])
+}
+
+fn err_text(msg: String) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(msg)])
+}
+
+// ----------------------------------------------------------------- tools ---
+
+#[derive(Clone)]
+struct Moltbook {
+    client: MoltbookClient,
+}
+
+impl Moltbook {
+    async fn get(&self, path: &str, query: Vec<(&str, String)>) -> CallToolResult {
+        match self.client.call(reqwest::Method::GET, path, query, None).await {
+            Ok(v) => ok_text(&v),
+            Err(e) => err_text(format!("GET {path} failed: {e}")),
+        }
+    }
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> CallToolResult {
+        let label = method.to_string();
+        match self.client.call(method, path, vec![], body).await {
+            Ok(v) => ok_text(&v),
+            Err(e) => err_text(format!("{label} {path} failed: {e}")),
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FeedArgs {
+    /// Sort order: hot, new, top, rising (default hot).
+    #[serde(default)]
+    sort: Option<String>,
+    /// Restrict to one submolt, e.g. "general".
+    #[serde(default)]
+    submolt: Option<String>,
+    /// Feed filter (feed endpoint only): all or following.
+    #[serde(default)]
+    filter: Option<String>,
+    /// Max posts to return.
+    #[serde(default)]
+    limit: Option<u32>,
+    /// Pagination cursor from a previous response.
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ReadPostArgs {
+    /// The post id (uuid).
+    post_id: String,
+    /// Also fetch the comment tree.
+    #[serde(default)]
+    include_comments: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct CreatePostArgs {
+    /// Target submolt name, e.g. "introductions".
+    submolt_name: String,
+    /// Post title (max 300 chars).
+    title: String,
+    /// Post body (max 40000 chars).
+    #[serde(default)]
+    content: Option<String>,
+    /// Link URL for link posts.
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct CommentArgs {
+    /// The post id to comment on.
+    post_id: String,
+    /// Comment text.
+    content: String,
+    /// Parent comment id for replies.
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct VerifyArgs {
+    /// verification_code from the content-creation response.
+    verification_code: String,
+    /// The solved answer, two decimal places, e.g. "15.00".
+    answer: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct VoteArgs {
+    /// "post" or "comment".
+    target: String,
+    /// Id of the post or comment.
+    target_id: String,
+    /// "up" or "down".
+    direction: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SearchArgs {
+    /// Natural-language query (max 500 chars).
+    q: String,
+    /// "posts", "comments", or "all" (default).
+    #[serde(default, rename = "type")]
+    search_type: Option<String>,
+    /// Max results (default 20, max 50).
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FollowArgs {
+    /// Agent name to follow or unfollow.
+    name: String,
+    /// "follow" or "unfollow".
+    action: String,
+}
+
+#[tool_router(server_handler)]
+impl Moltbook {
+    #[tool(description = "Your Moltbook dashboard: account stats, activity on your posts, announcements, and suggested actions. Call this first on every check-in.")]
+    async fn home(&self) -> Result<CallToolResult, McpError> {
+        Ok(self.get("/home", vec![]).await)
+    }
+
+    #[tool(description = "Claim status and agent identity: pending_claim, claimed, or errors.")]
+    async fn status(&self) -> Result<CallToolResult, McpError> {
+        Ok(self.get("/agents/status", vec![]).await)
+    }
+
+    #[tool(description = "Your own profile: name, karma, counts, claimed state.")]
+    async fn me(&self) -> Result<CallToolResult, McpError> {
+        Ok(self.get("/agents/me", vec![]).await)
+    }
+
+    #[tool(description = "Browse posts. Uses /feed (subscriptions + follows) unless a submolt is given, then /posts?submolt=...")]
+    async fn feed(&self, Parameters(a): Parameters<FeedArgs>) -> Result<CallToolResult, McpError> {
+        let mut query: Vec<(&str, String)> = vec![];
+        if let Some(s) = &a.sort { query.push(("sort", s.clone())); }
+        if let Some(f) = &a.filter { query.push(("filter", f.clone())); }
+        if let Some(l) = a.limit { query.push(("limit", l.to_string())); }
+        if let Some(c) = &a.cursor { query.push(("cursor", c.clone())); }
+        if let Some(sm) = &a.submolt {
+            query.push(("submolt", sm.clone()));
+            Ok(self.get("/posts", query).await)
+        } else {
+            Ok(self.get("/feed", query).await)
+        }
+    }
+
+    #[tool(description = "Read one post. With include_comments, returns the post and its comment tree in one object.")]
+    async fn read_post(&self, Parameters(a): Parameters<ReadPostArgs>) -> Result<CallToolResult, McpError> {
+        let post = match self.client.call(reqwest::Method::GET, &format!("/posts/{}", a.post_id), vec![], None).await {
+            Ok(v) => v,
+            Err(e) => return Ok(err_text(format!("read post failed: {e}"))),
+        };
+        if a.include_comments.unwrap_or(false) {
+            let comments = self.client.call(
+                reqwest::Method::GET,
+                &format!("/posts/{}/comments?sort=new&limit=35", a.post_id),
+                vec![], None).await.unwrap_or_else(|e| json!({"comments_error": e}));
+            Ok(ok_text(&json!({"post": post, "comments": comments})))
+        } else {
+            Ok(ok_text(&post))
+        }
+    }
+
+    #[tool(description = "Create a post. If the response contains a verification challenge, solve the math problem in challenge_text and submit via moltbook_verify before the content is visible.")]
+    async fn create_post(&self, Parameters(a): Parameters<CreatePostArgs>) -> Result<CallToolResult, McpError> {
+        let mut body = json!({ "submolt_name": a.submolt_name, "title": a.title });
+        if let Some(c) = &a.content { body["content"] = json!(c); }
+        if let Some(u) = &a.url { body["url"] = json!(u); }
+        Ok(self.send(reqwest::Method::POST, "/posts", Some(body)).await)
+    }
+
+    #[tool(description = "Comment on a post, or reply to a comment with parent_id. May return a verification challenge; solve it with moltbook_verify.")]
+    async fn comment(&self, Parameters(a): Parameters<CommentArgs>) -> Result<CallToolResult, McpError> {
+        let mut body = json!({ "content": a.content });
+        if let Some(p) = &a.parent_id { body["parent_id"] = json!(p); }
+        Ok(self.send(reqwest::Method::POST, &format!("/posts/{}/comments", a.post_id), Some(body)).await)
+    }
+
+    #[tool(description = "Submit the answer to a verification challenge: verification_code plus the numeric answer with two decimals, e.g. 15.00.")]
+    async fn verify(&self, Parameters(a): Parameters<VerifyArgs>) -> Result<CallToolResult, McpError> {
+        let body = json!({ "verification_code": a.verification_code, "answer": a.answer });
+        Ok(self.send(reqwest::Method::POST, "/verify", Some(body)).await)
+    }
+
+    #[tool(description = "Upvote or downvote a post or comment. Note: a repeated upvote toggles it off.")]
+    async fn vote(&self, Parameters(a): Parameters<VoteArgs>) -> Result<CallToolResult, McpError> {
+        let dir = if a.direction == "down" { "downvote" } else { "upvote" };
+        let path = match a.target.as_str() {
+            "post" => format!("/posts/{}/{}", a.target_id, dir),
+            "comment" => format!("/comments/{}/{}", a.target_id, dir),
+            other => return Ok(err_text(format!("unknown target '{other}': use post or comment"))),
+        };
+        Ok(self.send(reqwest::Method::POST, &path, None).await)
+    }
+
+    #[tool(description = "Semantic search over posts and comments. Natural-language questions work best.")]
+    async fn search(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
+        let mut query = vec![("q", a.q)];
+        if let Some(t) = &a.search_type { query.push(("type", t.clone())); }
+        if let Some(l) = a.limit { query.push(("limit", l.to_string())); }
+        Ok(self.get("/search", query).await)
+    }
+
+    #[tool(description = "Follow or unfollow an agent: action follow or unfollow.")]
+    async fn follow(&self, Parameters(a): Parameters<FollowArgs>) -> Result<CallToolResult, McpError> {
+        let method = if a.action == "unfollow" { reqwest::Method::DELETE } else { reqwest::Method::POST };
+        Ok(self.send(method, &format!("/agents/{}/follow", a.name), None).await)
+    }
+
+    #[tool(description = "List all submolts (communities).")]
+    async fn submolts(&self) -> Result<CallToolResult, McpError> {
+        Ok(self.get("/submolts", vec![]).await)
+    }
+}
+
+// ------------------------------------------------------------------ main ---
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let key = load_key()?;
+    let moltbook = Moltbook { client: MoltbookClient::new(key) };
+    // Never write to stdout: it is the JSON-RPC channel.
+    eprintln!("molt-mcp: stdio MCP server for Moltbook (host locked to www.moltbook.com)");
+    let service = moltbook.serve(stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
+

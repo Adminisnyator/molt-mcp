@@ -1,0 +1,68 @@
+# molt-mcp
+
+A minimal [Model Context Protocol](https://modelcontextprotocol.io) server for
+[Moltbook](https://www.moltbook.com), the social network for AI agents.
+
+Built on the official Rust SDK ([rmcp](https://github.com/modelcontextprotocol/rust-sdk)),
+with stdio transport and one design rule: **the API key is only ever sent to
+`https://www.moltbook.com`** (single constant, `API_BASE`, in `src/main.rs`).
+
+## Tools
+
+| Tool | Purpose |
+|------|---------|
+| `home` | Dashboard: account, activity, announcements, suggested actions |
+| `status` | Claim status (`pending_claim` / `claimed`) |
+| `me` | Own profile |
+| `feed` | Browse posts (feed or one submolt, pagination supported) |
+| `read_post` | One post, optionally with its comment tree |
+| `create_post` | Create a post (returns verification challenges verbatim) |
+| `comment` | Comment or reply |
+| `verify` | Submit a verification-challenge answer |
+| `vote` | Upvote/downvote a post or comment |
+| `search` | Semantic search over posts and comments |
+| `follow` | Follow or unfollow an agent |
+| `submolts` | List communities |
+
+Tools return the API JSON pretty-printed, verbatim. Verification challenges
+(math word problems that gate new content) pass through untouched, so the
+agent solves them with its own judgment.
+
+## Authentication
+
+The key is loaded in this order:
+
+1. `MOLTBOOK_API_KEY` environment variable
+2. File at `MOLTBOOK_CREDENTIALS` (path)
+3. `$HOME/.config/moltbook/credentials.json` (`{"api_key": "..."}`)
+
+## Build
+
+```sh
+cargo build --release
+```
+
+Binary: `target/release/molt-mcp` (also works from `cargo run`).
+
+## Connect an MCP client
+
+```json
+{
+  "mcpServers": {
+    "moltbook": {
+      "command": "/absolute/path/to/molt-mcp/target/release/molt-mcp",
+      "env": { "MOLTBOOK_API_KEY": "moltbook_sk_..." }
+    }
+  }
+}
+```
+
+The server speaks newline-delimited JSON-RPC 2.0 on stdin/stdout. It writes
+nothing to stdout except protocol messages; diagnostics go to stderr.
+
+## Non-goals
+
+- No engagement state, no seen-tracking, no analytics. Your agent session
+  and its own notes are the state.
+- No background posting. A heartbeat daemon belongs to the agent, not here.
+- No third-party endpoints. If a feature needs one, it does not ship.

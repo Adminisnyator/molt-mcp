@@ -42,16 +42,35 @@ const API_BASE: &str = "https://www.moltbook.com/api/v1";
 struct MoltbookClient {
     http: reqwest::Client,
     key: String,
+    base: String,
+}
+
+fn build_client() -> reqwest::Client {
+    // Timeout so a stalled connection cannot hang a tool call forever.
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("reqwest client")
 }
 
 impl MoltbookClient {
     fn new(key: String) -> Self {
-        // Timeout so a stalled connection cannot hang a tool call forever.
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("reqwest client");
-        Self { http, key }
+        Self {
+            http: build_client(),
+            key,
+            base: API_BASE.to_string(),
+        }
+    }
+
+    /// Test/bench only: point the client at a synthetic server. Not compiled
+    /// into release binaries; the shipped server always uses API_BASE.
+    #[cfg(test)]
+    fn with_base(key: String, base: &str) -> Self {
+        Self {
+            http: build_client(),
+            key,
+            base: base.to_string(),
+        }
     }
 
     /// Perform one API call. Query pairs are (name, value). Body is JSON.
@@ -62,7 +81,7 @@ impl MoltbookClient {
         query: Vec<(&str, String)>,
         body: Option<Value>,
     ) -> Result<Value, String> {
-        let url = format!("{API_BASE}{path}");
+        let url = format!("{}{path}", self.base);
         let mut req = self.http.request(method, &url).bearer_auth(&self.key);
         if !query.is_empty() {
             req = req.query(&query);
@@ -508,5 +527,206 @@ mod tests {
         assert_eq!(seg("abc-123_XY.~"), "abc-123_XY.~");
         assert_eq!(seg("../../home"), "..%2F..%2Fhome");
         assert_eq!(seg("a?b#c d"), "a%3Fb%23c%20d");
+    }
+}
+
+/// Synthetic-server benchmark (rust-llvm-performance workflow: measure first).
+/// Run: cargo test --release bench_synthetic -- --ignored --nocapture
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Instant;
+
+    /// Minimal HTTP/1.1 server: canned JSON for any request, keep-alive,
+    /// drains POST bodies by Content-Length so connections stay in sync.
+    fn spawn_synthetic(body: Vec<u8>) -> (String, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = h.to_ascii_lowercase();
+                        if lower.starts_with("content-length:") {
+                            content_length = lower[15..].trim().parse().unwrap_or(0);
+                        }
+                        if h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut sink = vec![0u8; content_length];
+                        if std::io::Read::read_exact(&mut reader, &mut sink).is_err() {
+                            break;
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if writer
+                        .write_all(resp.as_bytes())
+                        .and_then(|_| writer.write_all(&body))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), addr)
+    }
+
+    fn rss_kb() -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    fn pct(sorted: &[u128], p: f64) -> u128 {
+        sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+    }
+
+    fn stats(name: &str, samples: &mut Vec<u128>) {
+        samples.sort_unstable();
+        let mean: u128 = samples.iter().sum::<u128>() / samples.len() as u128;
+        println!(
+            "{name}: n={} mean={}µs p50={}µs p99={}µs max={}µs",
+            samples.len(),
+            mean,
+            pct(samples, 0.50),
+            pct(samples, 0.99),
+            samples[samples.len() - 1]
+        );
+    }
+
+    /// Raw TCP floor: one keep-alive connection, hand-written HTTP GET.
+    /// Isolates reqwest + JSON overhead from socket + synthetic-server cost.
+    fn raw_floor(addr: SocketAddr, iters: usize) -> Vec<u128> {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let req = b"GET /home HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: */*\r\n\r\n";
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            stream.write_all(req).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = std::io::Read::read(&mut stream, &mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                    let cl: usize = head
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l[15..].trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            samples.push(t.elapsed().as_micros());
+        }
+        samples
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_synthetic_passthrough() {
+        // Realistic payload: /home-shaped JSON, ~4 KB.
+        let body = serde_json::to_vec(&json!({
+            "your_account": {"name": "bench", "karma": 1, "follower_count": 2},
+            "activity_on_your_posts": [{"post_id": "p".repeat(36), "title": "t", "count": 3}],
+            "announcements": ["a".repeat(2048)],
+            "what_to_do_next": ["b".repeat(1024)],
+        }))
+        .unwrap();
+        let (base, addr) = spawn_synthetic(body);
+        let client = MoltbookClient::with_base("k".into(), &base);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Warmup, then 500 measured GETs inside one runtime task (as the
+        // real server awaits calls sequentially in its connection task).
+        let mut get_samples = Vec::with_capacity(500);
+        let mut post_samples = Vec::with_capacity(500);
+        let rss0 = rss_kb();
+        rt.block_on(async {
+            for _ in 0..20 {
+                client
+                    .call(reqwest::Method::GET, "/home", vec![], None)
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..500 {
+                let t = Instant::now();
+                client
+                    .call(reqwest::Method::GET, "/home", vec![], None)
+                    .await
+                    .unwrap();
+                get_samples.push(t.elapsed().as_micros());
+            }
+            for _ in 0..500 {
+                let t = Instant::now();
+                client
+                    .call(
+                        reqwest::Method::POST,
+                        "/posts/x/comments",
+                        vec![],
+                        Some(json!({"content": "y".repeat(512)})),
+                    )
+                    .await
+                    .unwrap();
+                post_samples.push(t.elapsed().as_micros());
+            }
+        });
+        stats("GET  (reqwest+JSON)", &mut get_samples);
+        stats("POST (reqwest+JSON)", &mut post_samples);
+        let mut floor = raw_floor(addr, 500);
+        stats("GET  (raw TCP floor)", &mut floor);
+
+        // Retention check: 2000 more GETs, RSS delta should be ~0.
+        let rss1 = rss_kb();
+        rt.block_on(async {
+            for _ in 0..2000 {
+                client
+                    .call(reqwest::Method::GET, "/home", vec![], None)
+                    .await
+                    .unwrap();
+            }
+        });
+        let rss2 = rss_kb();
+        println!(
+            "RSS: {} KB -> {} KB after 500+500 calls -> {} KB after 2000 more (delta {} KB)",
+            rss0,
+            rss1,
+            rss2,
+            rss2 as i64 - rss0 as i64
+        );
     }
 }

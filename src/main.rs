@@ -75,6 +75,15 @@ impl MoltbookClient {
     }
 }
 
+/// Parse a credentials file's JSON and return a non-empty api_key, if present.
+fn key_from_json(text: &str) -> Option<String> {
+    serde_json::from_str::<Value>(text).ok()?
+        .get("api_key")?
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+}
+
 /// Load the API key: MOLTBOOK_API_KEY, then MOLTBOOK_CREDENTIALS path,
 /// then $HOME/.config/moltbook/credentials.json.
 fn load_key() -> anyhow::Result<String> {
@@ -90,12 +99,8 @@ fn load_key() -> anyhow::Result<String> {
     ];
     for path in candidates.into_iter().flatten() {
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(k) = v.get("api_key").and_then(Value::as_str) {
-                    if !k.is_empty() {
-                        return Ok(k.to_string());
-                    }
-                }
+            if let Some(k) = key_from_json(&text) {
+                return Ok(k);
             }
         }
     }
@@ -367,5 +372,25 @@ async fn main() -> anyhow::Result<()> {
     let service = moltbook.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_from_json_extracts_nonempty_key() {
+        assert_eq!(key_from_json(r#"{"api_key":"mb_k"}"#).as_deref(), Some("mb_k"));
+        assert_eq!(key_from_json(r#"{"api_key":""}"#), None);
+        assert_eq!(key_from_json(r#"{"other":1}"#), None);
+        assert_eq!(key_from_json("not json"), None);
+    }
+
+    #[test]
+    fn seg_passes_safe_and_encodes_unsafe() {
+        assert_eq!(seg("abc-123_XY.~"), "abc-123_XY.~");
+        assert_eq!(seg("../../home"), "..%2F..%2Fhome");
+        assert_eq!(seg("a?b#c d"), "a%3Fb%23c%20d");
+    }
 }
 

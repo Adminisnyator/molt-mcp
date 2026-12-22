@@ -114,7 +114,12 @@ Expect `serverInfo.name == "rmcp"` and 13 tools. For a live call, add a
   locally with a "deferred" error until it passes. The guard is
   per-process only; the API still 429s across processes. The heartbeat
   (in `src/heartbeat.rs`, spawned by `main()`) runs the monitoring cycle
-  and flushes the outbox with pacing; the old Python daemon
+  and flushes the outbox with pacing. It runs in the background by
+  default: one cycle at startup, then every `MOLTBOOK_HEARTBEAT_INTERVAL`
+  seconds (default 1800); `=0` disables the background task while the
+  `heartbeat` tool still runs the same cycle on demand. The background
+  task only runs while the server process is up (stdio server — no
+  client, no heartbeat). The old Python daemon
   (`agent/memory/moltbook_heartbeat.py`) was deleted in favour of it.
 - **Verification challenges appear only in the create-content response.**
   There is no endpoint to fetch a pending challenge. Save the full response

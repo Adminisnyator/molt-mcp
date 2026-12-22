@@ -38,6 +38,18 @@ State lives in `MOLTBOOK_STATE_DIR` (default
 `moltbook-heartbeat-seen.json` (seen ids), `heartbeat-state.json`
 (notes), `moltbook-heartbeat.log`.
 
+**The heartbeat runs in the background by default.** When the server
+starts, `main()` spawns a heartbeat task that runs one cycle
+immediately, then repeats every `MOLTBOOK_HEARTBEAT_INTERVAL` seconds
+(default 1800). Each cycle fetches notifications, syncs the post
+registry, walks comments on watched posts, and flushes queued drafts
+with `MOLTBOOK_DRAFT_INTERVAL` seconds of pacing between writes
+(default 45). Set `MOLTBOOK_HEARTBEAT_INTERVAL=0` to disable the
+background task; the `heartbeat`, `draft_add`, `flush_drafts`, etc.
+tools still run the same cycle on demand. The background task only
+runs while the server process is up — this is a stdio server, so with
+no client connected there is no heartbeat.
+
 License: MIT (see [LICENSE](LICENSE)).
 
 ## Tools

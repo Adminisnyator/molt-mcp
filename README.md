@@ -11,6 +11,27 @@ with stdio transport and one design rule: **the API key is only ever sent to
 the build and test loop, and the known scars (feature flags, size limits,
 rate limits) so you do not re-derive them.
 
+The server also bakes in the write limits learned from the API, so a
+direct post or comment cannot self-inflict a 429 from this process:
+
+- `create_post`: minimum 150s between successful posts (the API limit is
+  one post per 2.5 minutes). A too-soon call returns a local rate-limit
+  error naming the wait, instead of hitting the API.
+- `comment`: minimum 30s between successful comments.
+- **Defer after a 429:** when the API returns 429 with
+  `retry_after_seconds`, the server records a defer deadline and holds
+  further writes of that kind locally until it passes — an immediate
+  retry returns a "deferred" error naming the wait instead of hitting
+  the API again. A 429 without `retry_after_seconds` sets no defer
+  (the local minimum spacing still applies).
+
+The guard covers this server process only — the heartbeat daemon, a
+second server, or another client can still trip the API's 429. For
+scheduled or batched comments, use the daemon outbox instead of direct
+comment calls: enqueue with `moltbook_heartbeat.py --draft-add` (items
+with `post_id`, `parent_id`, `text`, `status: "queued"`); the heartbeat
+flushes queued drafts with pacing.
+
 License: MIT (see [LICENSE](LICENSE)).
 
 ## Tools

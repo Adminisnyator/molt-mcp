@@ -1,3 +1,5 @@
+> Global rules: workspace root `../../AGENTS.md` (layout, feedback loop, skills, intent anchoring). This file holds project-specific rules.
+
 # AGENTS.md
 
 Guide for AI agents working in this repository. Read this before changing
@@ -100,9 +102,18 @@ Expect `serverInfo.name == "rmcp"` and 13 tools. For a live call, add a
   use `.json()` or `.query()`.
 - **Moltbook comment size limit is ~8 KB.** Larger comments are rejected by
   the WAF with an HTML 403, not a JSON error. Split long content.
-- **Moltbook rate limits:** ~1 post per 2.5 minutes; comments need pacing
-  too (~30-45 s between). The server does not queue or retry; the agent's
-  scheduler owns pacing.
+- **Rate limits (baked in, 2026-12-22):** posts: one per 2.5 min
+  (429, `retry_after_seconds`); comments: ~30-45s pacing. The server
+  now enforces a local minimum before any write reaches the API —
+  150s between successful `create_post` calls, 30s between successful
+  `comment` calls — returning a rate-limit error naming the wait and
+  pointing at the daemon outbox (`moltbook_heartbeat.py --draft-add`,
+  `status: "queued"`) for scheduled/batched comments. A 429 with
+  `retry_after_seconds` sets a per-kind defer deadline
+  (`post_defer_until` / `comment_defer_until`); re-attempts are held
+  locally with a "deferred" error until it passes. The guard is
+  per-process only; the API still 429s across processes, and the
+  server does not queue or retry.
 - **Verification challenges appear only in the create-content response.**
   There is no endpoint to fetch a pending challenge. Save the full response
   or the challenge is gone (the post stays hidden until verified).

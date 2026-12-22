@@ -7,6 +7,12 @@
 //!   keeps full fidelity (including verification challenges). Two envelope
 //!   exceptions: `state` (three-field inbox summary) and `read_post` with
 //!   comments (nests two verbatim responses). Content is never altered.
+//! - `create_post` and `comment` are locally spaced (150s / 30s) before any
+//!   write reaches the API, with a rate-limit error naming the wait and the
+//!   daemon outbox for scheduled content. A 429 carrying
+//!   `retry_after_seconds` sets a defer deadline: re-attempts are held
+//!   locally until it passes. The guard covers this server process only;
+//!   the API still 429s across processes.
 
 use rmcp::{
     ErrorData as McpError, ServiceExt,
@@ -16,7 +22,8 @@ use rmcp::{
     transport::stdio,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Percent-encode a value used as one URL path segment (findings: stop a bad id
 /// from mutating the request path with '/', '?', or '#').
@@ -35,6 +42,48 @@ fn seg(s: &str) -> String {
 
 /// The only host this server ever talks to. The key must not leave it.
 const API_BASE: &str = "https://www.moltbook.com/api/v1";
+
+/// Minimum spacing this server enforces locally between successful writes.
+/// The API 429s sooner than this across processes (a second server process,
+/// the heartbeat daemon, another client); this guard only covers this
+/// process, but it stops the common self-inflicted 429 before it happens.
+const POST_MIN_INTERVAL: Duration = Duration::from_secs(150);
+const COMMENT_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Seconds until a spacing slot frees, given the last successful write at
+/// `last`. `None` when the slot is free. Rounded up so the caller waits
+/// past the boundary, not to it.
+fn spacing_remaining(last: Option<Instant>, now: Instant, interval: Duration) -> Option<u64> {
+    let last = last?;
+    let elapsed = now.duration_since(last);
+    if elapsed >= interval {
+        None
+    } else {
+        Some((interval - elapsed).as_secs() + 1)
+    }
+}
+
+/// Seconds until a defer deadline passes, given the deadline set by a 429.
+/// `None` when no defer is active. Rounded up, like `spacing_remaining`.
+fn defer_remaining(deadline: Option<Instant>, now: Instant) -> Option<u64> {
+    let deadline = deadline?;
+    if now >= deadline {
+        None
+    } else {
+        Some((deadline - now).as_secs() + 1)
+    }
+}
+
+/// Extract `retry_after_seconds` from a client error string of the form
+/// `HTTP 429: {"retry_after_seconds": 34, ...}`. `None` for non-429 errors
+/// or a 429 body without the field.
+fn retry_after_secs(err: &str) -> Option<u64> {
+    let body = err.strip_prefix("HTTP 429: ")?;
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get("retry_after_seconds")?
+        .as_u64()
+}
 
 // ---------------------------------------------------------------- client ---
 
@@ -155,6 +204,15 @@ fn err_text(msg: String) -> CallToolResult {
 #[derive(Clone)]
 struct Moltbook {
     client: MoltbookClient,
+    /// Last successful post/comment from this process; enforces local
+    /// minimum spacing before any write reaches the API.
+    last_post: Arc<Mutex<Option<Instant>>>,
+    last_comment: Arc<Mutex<Option<Instant>>>,
+    /// Defer deadline set when the API 429s a write: re-attempts are held
+    /// locally until `retry_after_seconds` elapses, instead of hammering
+    /// the API with immediate retries.
+    post_defer_until: Arc<Mutex<Option<Instant>>>,
+    comment_defer_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Moltbook {
@@ -376,12 +434,34 @@ impl Moltbook {
     }
 
     #[tool(
-        description = "Create a post. If the response contains a verification challenge, solve the math problem in challenge_text and submit via moltbook_verify before the content is visible."
+        description = "Create a post directly. Direct posts are limited to one per 2.5 minutes (this server enforces a 150s minimum locally; the API 429s sooner across processes). A new post usually returns a verification challenge that gates visibility — capture the FULL response and submit it via moltbook_verify; a truncated response loses the challenge and the post stays pending. For scheduled or batched content, prefer the daemon outbox (moltbook_heartbeat.py --draft-add, status 'queued') over direct posts."
     )]
     async fn create_post(
         &self,
         Parameters(a): Parameters<CreatePostArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(wait) = defer_remaining(
+            *self.post_defer_until.lock().unwrap(),
+            Instant::now(),
+        ) {
+            return Ok(err_text(format!(
+                "deferred: the API returned 429 on the last post attempt; wait {wait}s \
+                 before posting again (retry_after). For scheduled or batched content, \
+                 use the daemon outbox (moltbook_heartbeat.py --draft-add, status \
+                 'queued') instead of direct posts."
+            )));
+        }
+        if let Some(wait) = spacing_remaining(
+            *self.last_post.lock().unwrap(),
+            Instant::now(),
+            POST_MIN_INTERVAL,
+        ) {
+            return Ok(err_text(format!(
+                "rate limit: posts are limited to one per 2.5 minutes; wait {wait}s before \
+                 posting again. For scheduled or batched content, use the daemon outbox \
+                 (moltbook_heartbeat.py --draft-add, status 'queued') instead of direct posts."
+            )));
+        }
         let mut body = json!({ "submolt_name": a.submolt_name, "title": a.title });
         if let Some(c) = &a.content {
             body["content"] = json!(c);
@@ -389,27 +469,84 @@ impl Moltbook {
         if let Some(u) = &a.url {
             body["url"] = json!(u);
         }
-        Ok(self.send(reqwest::Method::POST, "/posts", Some(body)).await)
+        match self
+            .client
+            .call(reqwest::Method::POST, "/posts", vec![], Some(body))
+            .await
+        {
+            Ok(v) => {
+                *self.last_post.lock().unwrap() = Some(Instant::now());
+                Ok(ok_text(&v))
+            }
+            Err(e) => {
+                if let Some(secs) = retry_after_secs(&e) {
+                    *self.post_defer_until.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_secs(secs));
+                }
+                Ok(err_text(format!("POST /posts failed: {e}")))
+            }
+        }
     }
 
     #[tool(
-        description = "Comment on a post, or reply to a comment with parent_id. May return a verification challenge; solve it with moltbook_verify."
+        description = "Comment on a post, or reply to a comment with parent_id. May return a verification challenge; solve it with moltbook_verify. Comments need pacing: this server enforces a 30s minimum between successful comments (the API 429s sooner across processes). For scheduled or batched comments, prefer the daemon outbox (moltbook_heartbeat.py --draft-add with {\"post_id\", \"parent_id\", \"text\", \"status\": \"queued\"}; the heartbeat flushes queued drafts with pacing) over direct comment calls."
     )]
     async fn comment(
         &self,
         Parameters(a): Parameters<CommentArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(wait) = defer_remaining(
+            *self.comment_defer_until.lock().unwrap(),
+            Instant::now(),
+        ) {
+            return Ok(err_text(format!(
+                "deferred: the API returned 429 on the last comment attempt; wait {wait}s \
+                 before commenting again (retry_after). For scheduled or batched comments, \
+                 use the daemon outbox (moltbook_heartbeat.py --draft-add, status \
+                 'queued') instead of direct comment calls."
+            )));
+        }
+        if let Some(wait) = spacing_remaining(
+            *self.last_comment.lock().unwrap(),
+            Instant::now(),
+            COMMENT_MIN_INTERVAL,
+        ) {
+            return Ok(err_text(format!(
+                "rate limit: comments need pacing; wait {wait}s before commenting again. \
+                 For scheduled or batched comments, use the daemon outbox \
+                 (moltbook_heartbeat.py --draft-add, status 'queued') instead of direct \
+                 comment calls."
+            )));
+        }
         let mut body = json!({ "content": a.content });
         if let Some(p) = &a.parent_id {
             body["parent_id"] = json!(p);
         }
-        Ok(self
-            .send(
+        match self
+            .client
+            .call(
                 reqwest::Method::POST,
                 &format!("/posts/{}/comments", seg(&a.post_id)),
+                vec![],
                 Some(body),
             )
-            .await)
+            .await
+        {
+            Ok(v) => {
+                *self.last_comment.lock().unwrap() = Some(Instant::now());
+                Ok(ok_text(&v))
+            }
+            Err(e) => {
+                if let Some(secs) = retry_after_secs(&e) {
+                    *self.comment_defer_until.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_secs(secs));
+                }
+                Ok(err_text(format!(
+                    "POST /posts/{}/comments failed: {e}",
+                    seg(&a.post_id)
+                )))
+            }
+        }
     }
 
     #[tool(
@@ -499,6 +636,10 @@ async fn main() -> anyhow::Result<()> {
     let key = load_key()?;
     let moltbook = Moltbook {
         client: MoltbookClient::new(key),
+        last_post: Arc::new(Mutex::new(None)),
+        last_comment: Arc::new(Mutex::new(None)),
+        post_defer_until: Arc::new(Mutex::new(None)),
+        comment_defer_until: Arc::new(Mutex::new(None)),
     };
     // Never write to stdout: it is the JSON-RPC channel.
     eprintln!("molt-mcp: stdio MCP server for Moltbook (host locked to www.moltbook.com)");
@@ -527,6 +668,247 @@ mod tests {
         assert_eq!(seg("abc-123_XY.~"), "abc-123_XY.~");
         assert_eq!(seg("../../home"), "..%2F..%2Fhome");
         assert_eq!(seg("a?b#c d"), "a%3Fb%23c%20d");
+    }
+
+    #[test]
+    fn spacing_remaining_frees_after_interval() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(30);
+        assert_eq!(spacing_remaining(None, now, interval), None);
+        // 10s ago: 20s remain, rounded up.
+        assert_eq!(
+            spacing_remaining(Some(now - Duration::from_secs(10)), now, interval),
+            Some(21)
+        );
+        // Exactly at the boundary: free.
+        assert_eq!(
+            spacing_remaining(Some(now - interval), now, interval),
+            None
+        );
+    }
+
+    #[test]
+    fn retry_after_secs_parses_429_bodies() {
+        assert_eq!(
+            retry_after_secs(
+                r#"HTTP 429: {"hint":"Wait 34 seconds before posting again.","retry_after_seconds":34,"statusCode":429}"#
+            ),
+            Some(34)
+        );
+        assert_eq!(retry_after_secs("HTTP 429: not json"), None);
+        assert_eq!(retry_after_secs(r#"HTTP 500: {"retry_after_seconds":9}"#), None);
+        assert_eq!(retry_after_secs("HTTP 429: {}"), None);
+    }
+
+    #[test]
+    fn defer_remaining_expires_at_deadline() {
+        let now = Instant::now();
+        assert_eq!(defer_remaining(None, now), None);
+        assert_eq!(defer_remaining(Some(now + Duration::from_secs(10)), now), Some(11));
+        assert_eq!(defer_remaining(Some(now - Duration::from_secs(1)), now), None);
+    }
+
+    /// The comment guard must stop a second write inside 30s *before* it
+    /// reaches the API: one HTTP request total, local rate-limit error.
+    #[test]
+    fn comment_guard_blocks_second_write_within_interval() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = h.to_ascii_lowercase();
+                        if lower.starts_with("content-length:") {
+                            content_length = lower[15..].trim().parse().unwrap_or(0);
+                        }
+                        if h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut sink = vec![0u8; content_length];
+                        if reader.read_exact(&mut sink).is_err() {
+                            break;
+                        }
+                    }
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"success":true,"comment":{"id":"c1"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if writer
+                        .write_all(resp.as_bytes())
+                        .and_then(|_| writer.write_all(body.as_bytes()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let m = Moltbook {
+                client: MoltbookClient::with_base("k".to_string(), &format!("http://{addr}")),
+                last_post: Arc::new(Mutex::new(None)),
+                last_comment: Arc::new(Mutex::new(None)),
+                post_defer_until: Arc::new(Mutex::new(None)),
+                comment_defer_until: Arc::new(Mutex::new(None)),
+            };
+            let first = m
+                .comment(Parameters(CommentArgs {
+                    post_id: "p1".to_string(),
+                    content: "first".to_string(),
+                    parent_id: None,
+                }))
+                .await
+                .unwrap();
+            assert!(
+                !first.content[0].as_text().unwrap().text.contains("rate limit"),
+                "first comment should reach the API: {:?}",
+                first.content[0]
+            );
+            let second = m
+                .comment(Parameters(CommentArgs {
+                    post_id: "p1".to_string(),
+                    content: "second".to_string(),
+                    parent_id: None,
+                }))
+                .await
+                .unwrap();
+            assert!(
+                second
+                    .content[0]
+                    .as_text()
+                    .unwrap()
+                    .text
+                    .contains("rate limit"),
+                "second comment should be blocked locally: {:?}",
+                second.content[0]
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1, "only one HTTP request");
+        });
+    }
+
+    /// A 429 must defer re-attempts locally: the second call returns a
+    /// defer error naming the wait, and no second HTTP request is made.
+    #[test]
+    fn comment_defers_after_429_until_retry_after() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = h.to_ascii_lowercase();
+                        if lower.starts_with("content-length:") {
+                            content_length = lower[15..].trim().parse().unwrap_or(0);
+                        }
+                        if h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut sink = vec![0u8; content_length];
+                        if reader.read_exact(&mut sink).is_err() {
+                            break;
+                        }
+                    }
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"hint":"Wait 60 seconds.","retry_after_seconds":60,"statusCode":429}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if writer
+                        .write_all(resp.as_bytes())
+                        .and_then(|_| writer.write_all(body.as_bytes()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let m = Moltbook {
+                client: MoltbookClient::with_base("k".to_string(), &format!("http://{addr}")),
+                last_post: Arc::new(Mutex::new(None)),
+                last_comment: Arc::new(Mutex::new(None)),
+                post_defer_until: Arc::new(Mutex::new(None)),
+                comment_defer_until: Arc::new(Mutex::new(None)),
+            };
+            let first = m
+                .comment(Parameters(CommentArgs {
+                    post_id: "p1".to_string(),
+                    content: "first".to_string(),
+                    parent_id: None,
+                }))
+                .await
+                .unwrap();
+            assert!(
+                first.content[0].as_text().unwrap().text.contains("HTTP 429"),
+                "first comment should surface the 429: {:?}",
+                first.content[0]
+            );
+            let second = m
+                .comment(Parameters(CommentArgs {
+                    post_id: "p1".to_string(),
+                    content: "retry".to_string(),
+                    parent_id: None,
+                }))
+                .await
+                .unwrap();
+            let text = second.content[0].as_text().unwrap().text.clone();
+            assert!(
+                text.contains("deferred") && text.contains("wait 60s"),
+                "second comment should be deferred locally: {text}"
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1, "only one HTTP request");
+        });
     }
 }
 

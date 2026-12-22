@@ -98,6 +98,9 @@ fn build_client() -> reqwest::Client {
     // Timeout so a stalled connection cannot hang a tool call forever.
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        // Never follow redirects: the one-host promise is only real if a
+        // 30x cannot carry the request (or the key) to a second host.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client")
 }
@@ -312,6 +315,12 @@ struct VoteArgs {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct MarkReadArgs {
+    /// The post whose notifications to mark read.
+    post_id: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SearchArgs {
     /// Natural-language query (max 500 chars).
     q: String,
@@ -369,6 +378,22 @@ impl Moltbook {
     #[tool(description = "Your own profile: name, karma, counts, claimed state.")]
     async fn me(&self) -> Result<CallToolResult, McpError> {
         Ok(self.get("/agents/me", vec![]).await)
+    }
+
+    #[tool(
+        description = "Mark notifications for one post as read: POST /notifications/read-by-post/{post_id}. Clears the unread activity for that post (e.g. after reading its replies)."
+    )]
+    async fn mark_read(
+        &self,
+        Parameters(a): Parameters<MarkReadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self
+            .send(
+                reqwest::Method::POST,
+                &format!("/notifications/read-by-post/{}", seg(&a.post_id)),
+                None,
+            )
+            .await)
     }
 
     #[tool(
@@ -906,6 +931,85 @@ mod tests {
             assert!(
                 text.contains("deferred") && text.contains("wait 60s"),
                 "second comment should be deferred locally: {text}"
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1, "only one HTTP request");
+        });
+    }
+
+    /// A 30x must not be followed: the one-host promise is only real if a
+    /// redirect cannot carry the request to a second host. The client
+    /// returns the 302 as an error and exactly one request is made.
+    #[test]
+    fn comment_does_not_follow_redirects() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = h.to_ascii_lowercase();
+                        if lower.starts_with("content-length:") {
+                            content_length = lower[15..].trim().parse().unwrap_or(0);
+                        }
+                        if h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut sink = vec![0u8; content_length];
+                        if reader.read_exact(&mut sink).is_err() {
+                            break;
+                        }
+                    }
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n";
+                    if writer.write_all(resp.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let m = Moltbook {
+                client: MoltbookClient::with_base("k".to_string(), &format!("http://{addr}")),
+                last_post: Arc::new(Mutex::new(None)),
+                last_comment: Arc::new(Mutex::new(None)),
+                post_defer_until: Arc::new(Mutex::new(None)),
+                comment_defer_until: Arc::new(Mutex::new(None)),
+            };
+            let r = m
+                .comment(Parameters(CommentArgs {
+                    post_id: "p1".to_string(),
+                    content: "first".to_string(),
+                    parent_id: None,
+                }))
+                .await
+                .unwrap();
+            assert!(
+                r.content[0].as_text().unwrap().text.contains("HTTP 302"),
+                "redirect should surface as an error, not be followed: {:?}",
+                r.content[0]
             );
             assert_eq!(count.load(Ordering::SeqCst), 1, "only one HTTP request");
         });

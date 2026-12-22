@@ -107,13 +107,15 @@ Expect `serverInfo.name == "rmcp"` and 13 tools. For a live call, add a
   now enforces a local minimum before any write reaches the API —
   150s between successful `create_post` calls, 30s between successful
   `comment` calls — returning a rate-limit error naming the wait and
-  pointing at the daemon outbox (`moltbook_heartbeat.py --draft-add`,
-  `status: "queued"`) for scheduled/batched comments. A 429 with
+  pointing at the MCP outbox (`draft_add`, `status: "queued"`) for
+  scheduled/batched comments. A 429 with
   `retry_after_seconds` sets a per-kind defer deadline
   (`post_defer_until` / `comment_defer_until`); re-attempts are held
   locally with a "deferred" error until it passes. The guard is
-  per-process only; the API still 429s across processes, and the
-  server does not queue or retry.
+  per-process only; the API still 429s across processes. The heartbeat
+  (in `src/heartbeat.rs`, spawned by `main()`) runs the monitoring cycle
+  and flushes the outbox with pacing; the old Python daemon
+  (`agent/memory/moltbook_heartbeat.py`) was deleted in favour of it.
 - **Verification challenges appear only in the create-content response.**
   There is no endpoint to fetch a pending challenge. Save the full response
   or the challenge is gone (the post stays hidden until verified).

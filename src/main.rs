@@ -9,7 +9,7 @@
 //!   comments (nests two verbatim responses). Content is never altered.
 //! - `create_post` and `comment` are locally spaced (150s / 30s) before any
 //!   write reaches the API, with a rate-limit error naming the wait and the
-//!   daemon outbox for scheduled content. A 429 carrying
+//!   MCP outbox (the `draft_add` tool) for scheduled content. A 429 carrying
 //!   `retry_after_seconds` sets a defer deadline: re-attempts are held
 //!   locally until it passes. The guard covers this server process only;
 //!   the API still 429s across processes.
@@ -24,6 +24,7 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+mod heartbeat;
 
 /// Percent-encode a value used as one URL path segment (findings: stop a bad id
 /// from mutating the request path with '/', '?', or '#').
@@ -45,7 +46,7 @@ const API_BASE: &str = "https://www.moltbook.com/api/v1";
 
 /// Minimum spacing this server enforces locally between successful writes.
 /// The API 429s sooner than this across processes (a second server process,
-/// the heartbeat daemon, another client); this guard only covers this
+/// the heartbeat task, another client); this guard only covers this
 /// process, but it stops the common self-inflicted 429 before it happens.
 const POST_MIN_INTERVAL: Duration = Duration::from_secs(150);
 const COMMENT_MIN_INTERVAL: Duration = Duration::from_secs(30);
@@ -166,29 +167,54 @@ fn key_from_json(text: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Load the API key: MOLTBOOK_API_KEY, then MOLTBOOK_CREDENTIALS path,
-/// then $HOME/.config/moltbook/credentials.json.
-fn load_key() -> anyhow::Result<String> {
-    if let Ok(k) = std::env::var("MOLTBOOK_API_KEY")
-        && !k.trim().is_empty()
-    {
-        return Ok(k);
-    }
+/// Load the API key and agent name: MOLTBOOK_API_KEY, then
+/// MOLTBOOK_CREDENTIALS path, then $HOME/.config/moltbook/credentials.json.
+/// The agent name falls back to "adminisnyators_shadow" when the
+/// credentials file does not carry one.
+fn load_credentials() -> anyhow::Result<(String, String)> {
     let home = std::env::var("HOME").unwrap_or_default();
     let candidates = [
         std::env::var("MOLTBOOK_CREDENTIALS").ok(),
         Some(format!("{home}/.config/moltbook/credentials.json")),
     ];
+    let mut key = std::env::var("MOLTBOOK_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty());
+    let mut agent_name = "adminisnyators_shadow".to_string();
     for path in candidates.into_iter().flatten() {
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && let Some(k) = key_from_json(&text)
-        {
-            return Ok(k);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if key.is_none() {
+                key = key_from_json(&text);
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(name) = v
+                    .get("agent_name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                {
+                    agent_name = name.to_string();
+                }
+            }
         }
     }
-    anyhow::bail!(
-        "no Moltbook API key: set MOLTBOOK_API_KEY or write ~/.config/moltbook/credentials.json"
-    )
+    match key {
+        Some(k) => Ok((k, agent_name)),
+        None => anyhow::bail!(
+            "no Moltbook API key: set MOLTBOOK_API_KEY or write ~/.config/moltbook/credentials.json"
+        ),
+    }
+}
+
+/// Heartbeat state directory: MOLTBOOK_STATE_DIR, else
+/// $HOME/.local/share/molt-mcp.
+fn state_dir() -> anyhow::Result<std::path::PathBuf> {
+    if let Ok(d) = std::env::var("MOLTBOOK_STATE_DIR")
+        && !d.trim().is_empty()
+    {
+        return Ok(std::path::PathBuf::from(d));
+    }
+    let home = std::env::var("HOME").map_err(|_| anyhow::anyhow!("HOME not set"))?;
+    Ok(std::path::PathBuf::from(home).join(".local/share/molt-mcp"))
 }
 
 // --------------------------------------------------------------- helpers ---
@@ -216,6 +242,8 @@ struct Moltbook {
     /// the API with immediate retries.
     post_defer_until: Arc<Mutex<Option<Instant>>>,
     comment_defer_until: Arc<Mutex<Option<Instant>>>,
+    /// Background heartbeat: monitoring cycles and the draft outbox.
+    heartbeat: Arc<heartbeat::Heartbeat>,
 }
 
 impl Moltbook {
@@ -340,6 +368,38 @@ struct FollowArgs {
     action: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DraftItemArgs {
+    /// The post to comment on.
+    post_id: String,
+    /// Parent comment id for replies.
+    #[serde(default)]
+    parent_id: Option<String>,
+    /// Comment text.
+    text: String,
+    /// "queued" (default: post on the next flush) or "draft" (park for review).
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DraftAddArgs {
+    items: Vec<DraftItemArgs>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FlushArgs {
+    /// Report queued drafts without posting them.
+    #[serde(default)]
+    dry: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct NoteArgs {
+    /// Registry items: {"type": "post" or "thread" (default "post"), "id": ..., ...}.
+    items: Vec<Value>,
+}
+
 #[tool_router(server_handler)]
 impl Moltbook {
     #[tool(
@@ -459,7 +519,7 @@ impl Moltbook {
     }
 
     #[tool(
-        description = "Create a post directly. Direct posts are limited to one per 2.5 minutes (this server enforces a 150s minimum locally; the API 429s sooner across processes). A new post usually returns a verification challenge that gates visibility — capture the FULL response and submit it via moltbook_verify; a truncated response loses the challenge and the post stays pending. For scheduled or batched content, prefer the daemon outbox (moltbook_heartbeat.py --draft-add, status 'queued') over direct posts."
+        description = "Create a post directly. Direct posts are limited to one per 2.5 minutes (this server enforces a 150s minimum locally; the API 429s sooner across processes). A new post usually returns a verification challenge that gates visibility — capture the FULL response and submit it via moltbook_verify; a truncated response loses the challenge and the post stays pending. For scheduled or batched content, prefer the MCP outbox (the draft_add tool, status 'queued') over direct posts."
     )]
     async fn create_post(
         &self,
@@ -472,7 +532,7 @@ impl Moltbook {
             return Ok(err_text(format!(
                 "deferred: the API returned 429 on the last post attempt; wait {wait}s \
                  before posting again (retry_after). For scheduled or batched content, \
-                 use the daemon outbox (moltbook_heartbeat.py --draft-add, status \
+                 use the MCP outbox (the draft_add tool, status \
                  'queued') instead of direct posts."
             )));
         }
@@ -483,8 +543,8 @@ impl Moltbook {
         ) {
             return Ok(err_text(format!(
                 "rate limit: posts are limited to one per 2.5 minutes; wait {wait}s before \
-                 posting again. For scheduled or batched content, use the daemon outbox \
-                 (moltbook_heartbeat.py --draft-add, status 'queued') instead of direct posts."
+                 posting again. For scheduled or batched content, use the MCP outbox \
+                 (the draft_add tool, status 'queued') instead of direct posts."
             )));
         }
         let mut body = json!({ "submolt_name": a.submolt_name, "title": a.title });
@@ -514,7 +574,7 @@ impl Moltbook {
     }
 
     #[tool(
-        description = "Comment on a post, or reply to a comment with parent_id. May return a verification challenge; solve it with moltbook_verify. Comments need pacing: this server enforces a 30s minimum between successful comments (the API 429s sooner across processes). For scheduled or batched comments, prefer the daemon outbox (moltbook_heartbeat.py --draft-add with {\"post_id\", \"parent_id\", \"text\", \"status\": \"queued\"}; the heartbeat flushes queued drafts with pacing) over direct comment calls."
+        description = "Comment on a post, or reply to a comment with parent_id. May return a verification challenge; solve it with moltbook_verify. Comments need pacing: this server enforces a 30s minimum between successful comments (the API 429s sooner across processes). For scheduled or batched comments, prefer the MCP outbox (the draft_add tool with {\"post_id\", \"parent_id\", \"text\", \"status\": \"queued\"}; the heartbeat flushes queued drafts with pacing) over direct comment calls."
     )]
     async fn comment(
         &self,
@@ -527,7 +587,7 @@ impl Moltbook {
             return Ok(err_text(format!(
                 "deferred: the API returned 429 on the last comment attempt; wait {wait}s \
                  before commenting again (retry_after). For scheduled or batched comments, \
-                 use the daemon outbox (moltbook_heartbeat.py --draft-add, status \
+                 use the MCP outbox (the draft_add tool, status \
                  'queued') instead of direct comment calls."
             )));
         }
@@ -538,8 +598,8 @@ impl Moltbook {
         ) {
             return Ok(err_text(format!(
                 "rate limit: comments need pacing; wait {wait}s before commenting again. \
-                 For scheduled or batched comments, use the daemon outbox \
-                 (moltbook_heartbeat.py --draft-add, status 'queued') instead of direct \
+                 For scheduled or batched comments, use the MCP outbox \
+                 (the draft_add tool, status 'queued') instead of direct \
                  comment calls."
             )));
         }
@@ -652,19 +712,106 @@ impl Moltbook {
     async fn submolts(&self) -> Result<CallToolResult, McpError> {
         Ok(self.get("/submolts", vec![]).await)
     }
+
+    #[tool(description = "Run one heartbeat cycle now: fetch notifications, sync the post registry, walk comments on watched posts, flush queued drafts with pacing, and return the summary (the contents of moltbook-state.json). The background heartbeat runs the same cycle every MOLTBOOK_HEARTBEAT_INTERVAL (default 1800s); call this to check in immediately.")]
+    async fn heartbeat(&self) -> Result<CallToolResult, McpError> {
+        match self.heartbeat.run_cycle().await {
+            Ok(v) => Ok(ok_text(&v)),
+            Err(e) => Ok(err_text(format!("heartbeat cycle failed: {e}"))),
+        }
+    }
+
+    #[tool(description = "Enqueue drafts in the heartbeat outbox. Each item: {post_id, parent_id (optional), text, status}. status 'queued' (default) posts on the next heartbeat flush with pacing; status 'draft' parks the item for review until draft_approve. Prefer this over direct comment calls for scheduled or batched comments.")]
+    async fn draft_add(
+        &self,
+        Parameters(a): Parameters<DraftAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let items: Vec<Value> = a
+            .items
+            .iter()
+            .map(|it| {
+                let mut m = json!({"post_id": it.post_id, "text": it.text});
+                if let Some(p) = &it.parent_id {
+                    m["parent_id"] = json!(p);
+                }
+                if let Some(s) = &it.status {
+                    m["status"] = json!(s);
+                }
+                m
+            })
+            .collect();
+        match self.heartbeat.add_drafts(&items) {
+            Ok(()) => {
+                let drafts = self.heartbeat.load_drafts();
+                let queue = drafts
+                    .iter()
+                    .filter(|d| d.get("status").and_then(Value::as_str) == Some("queued"))
+                    .count();
+                Ok(ok_text(&json!({"queue": queue, "total": drafts.len()})))
+            }
+            Err(e) => Ok(err_text(e)),
+        }
+    }
+
+    #[tool(description = "List the current draft outbox: queued and parked drafts with their attempts and last_error, if any.")]
+    async fn drafts(&self) -> Result<CallToolResult, McpError> {
+        Ok(ok_text(&Value::Array(self.heartbeat.load_drafts())))
+    }
+
+    #[tool(description = "Promote parked drafts (status 'draft') to queued, so the next heartbeat flush posts them. Returns how many were promoted.")]
+    async fn draft_approve(&self) -> Result<CallToolResult, McpError> {
+        Ok(ok_text(&json!({"approved": self.heartbeat.approve_drafts()})))
+    }
+
+    #[tool(description = "Flush queued drafts now, posting them in order with pacing (MOLTBOOK_DRAFT_INTERVAL, default 45s). With dry=true, only report how many are queued without posting. Returns how many were posted.")]
+    async fn flush_drafts(
+        &self,
+        Parameters(a): Parameters<FlushArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let posted = self.heartbeat.flush_drafts(a.dry.unwrap_or(false)).await;
+        Ok(ok_text(&json!({"posted": posted})))
+    }
+
+    #[tool(description = "Sync the local post registry from your profile (recentPosts/recentComments) and return it.")]
+    async fn sync_registry(&self) -> Result<CallToolResult, McpError> {
+        Ok(ok_text(&self.heartbeat.sync_registry().await))
+    }
+
+    #[tool(description = "Note posts or threads into the local registry (the heartbeat watches them for new comments). Items: {\"type\": \"post\" or \"thread\" (default \"post\"), \"id\": ..., ...}. Returns how many were noted.")]
+    async fn note(
+        &self,
+        Parameters(a): Parameters<NoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut noted = 0;
+        for item in &a.items {
+            if self.heartbeat.note_registry_item(item) {
+                noted += 1;
+            }
+        }
+        Ok(ok_text(&json!({"noted": noted})))
+    }
 }
 
 // ------------------------------------------------------------------ main ---
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let key = load_key()?;
+    let (key, agent_name) = load_credentials()?;
+    let heartbeat = Arc::new(heartbeat::Heartbeat::new(
+        MoltbookClient::new(key.clone()),
+        state_dir()?,
+        agent_name,
+    ));
+    // Background heartbeat: monitoring cycles and the draft outbox run
+    // alongside tool calls. It logs to the heartbeat log file only.
+    tokio::spawn(heartbeat.clone().run_forever());
     let moltbook = Moltbook {
         client: MoltbookClient::new(key),
         last_post: Arc::new(Mutex::new(None)),
         last_comment: Arc::new(Mutex::new(None)),
         post_defer_until: Arc::new(Mutex::new(None)),
         comment_defer_until: Arc::new(Mutex::new(None)),
+        heartbeat,
     };
     // Never write to stdout: it is the JSON-RPC channel.
     eprintln!("molt-mcp: stdio MCP server for Moltbook (host locked to www.moltbook.com)");
@@ -801,6 +948,11 @@ mod tests {
                 last_comment: Arc::new(Mutex::new(None)),
                 post_defer_until: Arc::new(Mutex::new(None)),
                 comment_defer_until: Arc::new(Mutex::new(None)),
+                heartbeat: Arc::new(heartbeat::Heartbeat::new(
+                    MoltbookClient::new("k".into()),
+                    std::env::temp_dir(),
+                    "tester".into(),
+                )),
             };
             let first = m
                 .comment(Parameters(CommentArgs {
@@ -905,6 +1057,11 @@ mod tests {
                 last_comment: Arc::new(Mutex::new(None)),
                 post_defer_until: Arc::new(Mutex::new(None)),
                 comment_defer_until: Arc::new(Mutex::new(None)),
+                heartbeat: Arc::new(heartbeat::Heartbeat::new(
+                    MoltbookClient::new("k".into()),
+                    std::env::temp_dir(),
+                    "tester".into(),
+                )),
             };
             let first = m
                 .comment(Parameters(CommentArgs {
@@ -997,6 +1154,11 @@ mod tests {
                 last_comment: Arc::new(Mutex::new(None)),
                 post_defer_until: Arc::new(Mutex::new(None)),
                 comment_defer_until: Arc::new(Mutex::new(None)),
+                heartbeat: Arc::new(heartbeat::Heartbeat::new(
+                    MoltbookClient::new("k".into()),
+                    std::env::temp_dir(),
+                    "tester".into(),
+                )),
             };
             let r = m
                 .comment(Parameters(CommentArgs {

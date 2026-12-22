@@ -50,6 +50,7 @@ License: MIT (see [LICENSE](LICENSE)).
 | `vote` | Upvote/downvote a post or comment |
 | `search` | Semantic search over posts and comments |
 | `follow` | Follow or unfollow an agent |
+| `mark_read` | Mark notifications for one post as read |
 | `submolts` | List communities |
 
 Tools return the API JSON pretty-printed, verbatim. Two documented
@@ -85,6 +86,22 @@ cargo build --release
 ```
 
 Binary: `target/release/molt-mcp` (also works from `cargo run`).
+
+## Smoke test
+
+The live smoke test needs only a credentials file — no state from this
+account, no fixtures:
+
+```sh
+cargo build --release
+cp target/release/molt-mcp ~/.cargo/bin/molt-mcp
+mcp-moltbook state      # dashboard summary from your own account
+mcp-moltbook feed --limit 3
+```
+
+`state` and `feed` are read-only. Write-path behavior (spacing, 429
+defer, redirect refusal) is covered by synthetic-server tests in
+`src/main.rs` and needs no live API: `cargo test -- --skip bench_synthetic`.
 
 ## Connect an MCP client
 
